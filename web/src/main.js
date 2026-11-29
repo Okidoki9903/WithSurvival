@@ -1,222 +1,192 @@
-// WithSurvival — bootstrap, renderer, camera and main loop.
+// WithSurvival — Le Grand Gel. Bootstrap, lights, loop.
 import * as THREE from 'three';
-import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
-import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
-import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
-import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
-import { World, generateTrees } from './world.js';
-import { Forest } from './forest.js';
-import { ItemRenderer } from './items.js';
+import { makeSky } from './models.js';
+import { AudioBus } from './audio.js';
 import { FX } from './fx.js';
-import { Audio } from './audio.js';
 import { Input } from './input.js';
 import { HUD } from './hud.js';
-import { Story } from './story.js';
-import { Game } from './game.js';
-import { CameraRig } from './camera.js';
-import { installCutaway } from './cutaway.js';
-import { Sky } from './sky.js';
+import { frameCamera } from './camera.js';
+import { Game, PAD_ORDER, clearSave } from './game.js';
 
-installCutaway();
-
-const SAVE_KEY = 'withsurvival-fortaube-v1';
 const params = new URLSearchParams(location.search);
-const mobile = matchMedia('(pointer: coarse)').matches || /Android|iPhone|iPad/i.test(navigator.userAgent);
-const quality = params.get('q') || (mobile ? 'medium' : 'high');
+const quality = params.get('q') || 'high';
+const fresh = params.has('fresh');
 
-// ---------------------------------------------------------------------------
-// Renderer & scene
-// ---------------------------------------------------------------------------
 const canvas = document.getElementById('c');
-const renderer = new THREE.WebGLRenderer({ canvas, antialias: quality !== 'low', powerPreference: 'high-performance' });
-renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, quality === 'high' ? 2 : quality === 'medium' ? 1.6 : 1));
+const renderer = new THREE.WebGLRenderer({
+  canvas,
+  antialias: quality !== 'low',
+  powerPreference: 'high-performance',
+  alpha: false,
+});
+renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, quality === 'high' ? 1.75 : quality === 'medium' ? 1.25 : 1));
 renderer.shadowMap.enabled = quality !== 'low';
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
-renderer.toneMappingExposure = 1.08;
+renderer.toneMappingExposure = 1.05;
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 
 const scene = new THREE.Scene();
-const SKY = new THREE.Color(0xdfe9f3);
-scene.background = SKY;
-scene.fog = new THREE.Fog(SKY, 80, 190);
+scene.background = new THREE.Color(0xd5e4f4);
+scene.fog = new THREE.Fog(0xd5e4f4, 28, 62);
 
-const camera = new THREE.PerspectiveCamera(30, 1, 1, 500);
+const camera = new THREE.PerspectiveCamera(46, 1, 0.1, 180);
+scene.add(makeSky());
 
-const hemi = new THREE.HemisphereLight(0xdde9ff, 0xc4cfdc, 1.35);
+const hemi = new THREE.HemisphereLight(0xd5e4ff, 0x8ea4bf, 0.92);
 scene.add(hemi);
-const sun = new THREE.DirectionalLight(0xffe8cc, 2.6);
+const sun = new THREE.DirectionalLight(0xfff0dc, 1.55);
 sun.castShadow = renderer.shadowMap.enabled;
-const SH = quality === 'high' ? 2048 : 1024;
-sun.shadow.mapSize.set(SH, SH);
+sun.shadow.mapSize.set(1024, 1024);
 const sc = sun.shadow.camera;
-sc.left = -34; sc.right = 34; sc.top = 34; sc.bottom = -34; sc.near = 1; sc.far = 120;
-sun.shadow.bias = -0.0004;
-sun.shadow.normalBias = 0.03;
-sun.shadow.radius = 3;
-scene.add(sun); scene.add(sun.target);
-const SUN_OFFSET = new THREE.Vector3(-20, 34, 8);
+sc.left = -18;
+sc.right = 18;
+sc.top = 18;
+sc.bottom = -18;
+sc.near = 2;
+sc.far = 48;
+sun.shadow.bias = -0.0006;
+sun.shadow.normalBias = 0.04;
+scene.add(sun, sun.target);
+const rim = new THREE.DirectionalLight(0x9eb6e8, 0.55);
+rim.position.set(8, 6, -10);
+scene.add(rim);
 
-// Optional bloom (?bloom); glows are otherwise faked with additive halos.
-let composer = null;
-if (params.has('bloom')) {
-  composer = new EffectComposer(renderer);
-  composer.addPass(new RenderPass(scene, camera));
-  composer.addPass(new UnrealBloomPass(new THREE.Vector2(256, 256), 0.5, 0.5, 1.15));
-  composer.addPass(new OutputPass());
-}
-
-// Falling snow
-const flakes = 1600;
-const flakeGeo = new THREE.BufferGeometry();
-const flakePos = new Float32Array(flakes * 3);
-for (let i = 0; i < flakes; i++) { flakePos[i * 3] = (Math.random() - 0.5) * 60; flakePos[i * 3 + 1] = Math.random() * 26; flakePos[i * 3 + 2] = (Math.random() - 0.5) * 60; }
-flakeGeo.setAttribute('position', new THREE.BufferAttribute(flakePos, 3));
-const snow = new THREE.Points(flakeGeo, new THREE.PointsMaterial({ color: 0xffffff, size: 0.14, transparent: true, opacity: 0.85, depthWrite: false }));
-snow.frustumCulled = false;
-scene.add(snow);
-
-// ---------------------------------------------------------------------------
-// World & game
-// ---------------------------------------------------------------------------
-const world = new World(scene);
-const forest = new Forest(scene, generateTrees(), { castShadow: renderer.shadowMap.enabled });
-world.forest = forest;
-const rig = new CameraRig(camera, sun, SUN_OFFSET, sc, SH, snow);
-const items = new ItemRenderer(scene);
-const fx = new FX(scene, camera, document.getElementById('fx-layer'));
-const audio = new Audio();
-const hud = new HUD();
-
-let save = null;
-if (params.has('fresh')) { try { localStorage.removeItem(SAVE_KEY); } catch { /* ignore */ } }
-try { save = JSON.parse(localStorage.getItem(SAVE_KEY) || 'null'); } catch { save = null; }
-const story = new Story(hud, save);
-story.onJournal = () => hud.journalNew();
-const game = new Game({ scene, camera, world, forest, items, fx, audio, hud, story, camYaw: rig.yaw, rig }, save);
-game.save = () => { try { localStorage.setItem(SAVE_KEY, JSON.stringify(game.serialize())); } catch { /* storage full or blocked */ } };
-setInterval(() => started && game.save(), 4000);
-document.addEventListener('visibilitychange', () => { if (document.hidden && started) game.save(); });
+const audio = new AudioBus();
+const fx = new FX(scene);
+const game = new Game({ scene, audio, fx, quality, fresh });
+game.camera = camera;
 
 const input = new Input(document.getElementById('touch'), document.getElementById('joy'), document.getElementById('joy-knob'));
+const hud = new HUD();
 
-// ---------------------------------------------------------------------------
-// UI wiring
-// ---------------------------------------------------------------------------
-let started = false;
+const flakes = quality === 'low' ? 220 : quality === 'medium' ? 480 : 800;
+const flakeGeo = new THREE.BufferGeometry();
+const flakePos = new Float32Array(flakes * 3);
+for (let i = 0; i < flakes; i++) {
+  flakePos[i * 3] = (Math.random() - 0.5) * 36;
+  flakePos[i * 3 + 1] = Math.random() * 18;
+  flakePos[i * 3 + 2] = (Math.random() - 0.5) * 36;
+}
+flakeGeo.setAttribute('position', new THREE.BufferAttribute(flakePos, 3));
+const snow = new THREE.Points(flakeGeo, new THREE.PointsMaterial({
+  color: 0xffffff,
+  size: 0.09,
+  transparent: true,
+  opacity: 0.85,
+  depthWrite: false,
+}));
+snow.frustumCulled = false;
+scene.add(snow);
+const flakeBase = flakePos.slice();
+
 const startEl = document.getElementById('start');
-function start() {
-  if (started) return;
-  started = true;
-  audio.unlock();
-  startEl.classList.add('gone');
-  document.body.classList.add('playing');
-  if (!save) setTimeout(() => story.beat('intro'), 600);
-}
-startEl.addEventListener('pointerdown', start);
-window.addEventListener('keydown', (e) => { if (!started && (e.code === 'Space' || e.code === 'Enter')) start(); });
-input.onFirst = () => { if (!started) start(); else audio.unlock(); };
+const journalEl = document.getElementById('journal');
+const menuEl = document.getElementById('menu');
+const loading = document.getElementById('loading');
 
-const soundBtn = document.getElementById('btn-sound');
-const syncSound = () => { soundBtn.classList.toggle('off', !audio.enabled); };
-syncSound();
-soundBtn.addEventListener('pointerdown', (e) => { e.stopPropagation(); audio.unlock(); audio.toggle(); syncSound(); });
-const menu = document.getElementById('menu');
-document.getElementById('btn-menu').addEventListener('pointerdown', (e) => { e.stopPropagation(); paused = true; menu.classList.add('on'); });
-document.getElementById('menu-resume').addEventListener('click', () => { paused = false; menu.classList.remove('on'); });
-const resetBtn = document.getElementById('menu-reset');
-resetBtn.addEventListener('click', () => {
-  // two taps instead of a confirm() dialog (blocked in embedded viewers)
-  if (!resetBtn.dataset.armed) {
-    resetBtn.dataset.armed = '1';
-    resetBtn.textContent = 'Touchez encore : tout effacer';
-    setTimeout(() => { delete resetBtn.dataset.armed; resetBtn.textContent = 'Recommencer l’aventure'; }, 3000);
-    return;
-  }
-  started = false;
-  try { localStorage.removeItem(SAVE_KEY); localStorage.removeItem('ws-journal-seen'); } catch { /* ignore */ }
-  location.reload();
-});
-let paused = false;
-hud.setupJournal(story, () => { paused = true; }, () => { paused = false; });
-document.getElementById('credits-continue').addEventListener('click', () => { document.getElementById('credits').classList.remove('on'); game.onCreditsClosed?.(); });
-
-// ---------------------------------------------------------------------------
-// Resize & camera
-// ---------------------------------------------------------------------------
 function resize() {
-  const w = window.innerWidth, h = window.innerHeight;
-  renderer.setSize(w, h, false);
-  composer?.setSize(w, h);
-  camera.aspect = w / h;
-  camera.fov = 30;
+  const w = window.innerWidth;
+  const h = window.innerHeight;
+  camera.aspect = w / Math.max(1, h);
   camera.updateProjectionMatrix();
-  rig.resize(w, h);
-  const bufH = renderer.getDrawingBufferSize(new THREE.Vector2()).y;
-  fx.setScale(bufH / (2 * Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2)));
+  renderer.setSize(w, h, false);
 }
+
+function begin() {
+  audio.unlock();
+  game.start();
+  document.body.classList.add('playing');
+  startEl.classList.add('gone');
+  if (loading) loading.textContent = '';
+}
+
+function openJournal() {
+  journalEl.classList.add('on');
+  hud.journalKey = '';
+  hud.renderJournal(game);
+}
+
+function closeJournal() {
+  journalEl.classList.remove('on');
+}
+
 window.addEventListener('resize', resize);
 resize();
+requestAnimationFrame(() => startEl.classList.add('ready'));
 
-rig.snapTo(game.player.x, game.player.z);
-function updateCamera(dt) {
-  rig.update(dt, game, input.zoom);
-  hud.pointer(game, camera);
-}
-
-// Sky and weather (blizzard, thaw, day and night, the swarm and the stars).
-const sky = new Sky({ scene, renderer, sun, hemi, snow, flakeGeo, world, forest, audio, camera, stormEl: document.getElementById('storm') });
-function updateWeather(dt) { sky.update(dt, game); }
-
-function updateSnow(dt) {
-  const a = flakeGeo.attributes.position.array;
-  const t = performance.now() * 0.001;
-  const w = game.weather || 0;
-  for (let i = 0; i < flakes; i++) {
-    a[i * 3 + 1] -= dt * (1.2 + (i % 7) * 0.12) * (1 + w * 2.5);
-    a[i * 3] += (Math.sin(t + i) * 0.4 + w * 9) * dt;
-    if (a[i * 3] > 30) a[i * 3] -= 60;
-    if (a[i * 3 + 1] < 0) { a[i * 3 + 1] = 26; a[i * 3] = (Math.random() - 0.5) * 60; a[i * 3 + 2] = (Math.random() - 0.5) * 60; }
+startEl.addEventListener('pointerdown', (e) => {
+  e.preventDefault();
+  begin();
+});
+document.getElementById('btn-sound').addEventListener('click', () => {
+  audio.unlock();
+  audio.toggle();
+});
+document.getElementById('btn-journal').addEventListener('click', () => {
+  if (journalEl.classList.contains('on')) closeJournal();
+  else openJournal();
+});
+document.getElementById('journal-close').addEventListener('click', closeJournal);
+document.getElementById('banner').addEventListener('click', openJournal);
+document.getElementById('btn-menu').addEventListener('click', () => {
+  const paused = game.togglePause();
+  menuEl.classList.toggle('on', paused);
+});
+document.getElementById('menu-resume').addEventListener('click', () => {
+  if (game.paused) game.togglePause();
+  menuEl.classList.remove('on');
+});
+document.getElementById('menu-reset').addEventListener('click', () => {
+  clearSave();
+  location.href = `${location.pathname}?fresh`;
+});
+window.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') {
+    const paused = game.togglePause();
+    menuEl.classList.toggle('on', paused);
   }
-  flakeGeo.attributes.position.needsUpdate = true;
-}
+});
 
-// ---------------------------------------------------------------------------
-// Loop
-// ---------------------------------------------------------------------------
 const clock = new THREE.Clock();
-let frames = 0, fpsT = 0, lowFps = 0;
-function step(dt, move) {
-  if (started && !paused) game.update(dt, move || input.read());
-  else if (!started) { game.drawItems(); game.player.model.pose(dt, 0); }
-  world.update(dt);
-  forest.update(dt);
-  fx.update(dt, window.innerHeight, window.innerWidth);
-  updateCamera(dt);
-  updateSnow(dt);
-  updateWeather(dt);
-}
-function frame() {
-  requestAnimationFrame(frame);
-  const dt = Math.min(clock.getDelta(), 1 / 20);
-  step(dt);
-  if (composer) composer.render(dt); else renderer.render(scene, camera);
-  // adaptive quality: drop bloom and resolution if the device struggles
-  frames++; fpsT += dt;
-  if (fpsT > 2) {
-    const fps = frames / fpsT;
-    frames = 0; fpsT = 0;
-    if (started && fps < 40 && !params.has('q')) {
-      lowFps++;
-      if (lowFps === 2 && composer) { composer = null; }
-      else if (lowFps === 4) { renderer.setPixelRatio(Math.max(1, renderer.getPixelRatio() * 0.75)); resize(); }
-    } else lowFps = 0;
-  }
-}
-frame();
-document.getElementById('loading')?.remove();
-startEl.classList.add('ready');
+const sunOffset = new THREE.Vector3(-12, 24, 10);
+const fogColor = new THREE.Color(0xd5e4f4);
+const blizzardFog = new THREE.Color(0xc3ceda);
 
-// Hooks for automated browser tests.
-// step(seconds, move) fast-forwards the whole simulation, camera and sky included.
-window.__ws = { game, world, forest, camera, renderer, input, start, rig, step: (sec, move) => { for (let i = 0; i < sec * 60; i++) step(1 / 60, move); }, get started() { return started; } };
+function frame(now) {
+  requestAnimationFrame(frame);
+  const dt = Math.min(0.05, clock.getDelta());
+  const w = window.innerWidth;
+  const h = window.innerHeight;
+  frameCamera(camera, game, w / Math.max(1, h), dt);
+  game.update(dt, game.paused ? { x: 0, z: 0 } : input.read());
+
+  sun.position.set(game.player.x, 0, game.player.z).add(sunOffset);
+  sun.target.position.set(game.player.x, 0, game.player.z);
+  const b = game.blizzard;
+  scene.fog.near = 28 - b * 12;
+  scene.fog.far = 62 - b * 22;
+  scene.fog.color.copy(fogColor).lerp(blizzardFog, b);
+  sun.intensity = 1.55 - b * 0.45;
+
+  const pos = snow.geometry.attributes.position;
+  const speed = (1.4 + b * 4.2) * dt;
+  for (let i = 0; i < flakes; i++) {
+    let y = pos.getY(i) - speed * (0.7 + (i % 5) * 0.15);
+    if (y < 0) y = 16;
+    const drift = Math.sin(now * 0.001 + i) * 0.35;
+    pos.setXYZ(i, game.player.x + flakeBase[i * 3] + drift, y, game.player.z + flakeBase[i * 3 + 2]);
+  }
+  pos.needsUpdate = true;
+  snow.position.x = 0;
+  snow.position.z = 0;
+
+  hud.sync(game, camera, w, h);
+  if (journalEl.classList.contains('on')) hud.renderJournal(game);
+  renderer.render(scene, camera);
+}
+requestAnimationFrame(frame);
+
+window.__ws = { game, input, start: begin, PAD_ORDER, THREE };
+
+if (params.has('autostart')) begin();

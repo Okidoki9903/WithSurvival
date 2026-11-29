@@ -1,95 +1,190 @@
-// Tiny WebAudio synth: no audio files needed.
-export class Audio {
+// Synthesized Web Audio cues. No sample files.
+export class AudioBus {
   constructor() {
     this.ctx = null;
     this.enabled = true;
-    try { this.enabled = localStorage.getItem('ws-sound') !== '0'; } catch { /* storage unavailable */ }
-    this.last = {};
+    this.bladeOsc = null;
+    this.bladeGain = null;
+    this.coinN = 0;
+    this.coinT = 0;
+    try { this.enabled = localStorage.getItem('ws-sound') !== '0'; } catch { /* private mode */ }
   }
+
   unlock() {
-    if (this.ctx) { if (this.ctx.state === 'suspended') this.ctx.resume(); return; }
     const AC = window.AudioContext || window.webkitAudioContext;
     if (!AC) return;
-    this.ctx = new AC();
-    this.master = this.ctx.createGain();
-    this.master.gain.value = this.enabled ? 0.55 : 0;
-    this.master.connect(this.ctx.destination);
-    this.startWind();
+    if (!this.ctx) {
+      this.ctx = new AC();
+      this.master = this.ctx.createGain();
+      this.master.gain.value = this.enabled ? 0.5 : 0;
+      this.master.connect(this.ctx.destination);
+      this.wind();
+      this.ensureBlade();
+    } else if (this.ctx.state === 'suspended') {
+      this.ctx.resume();
+    }
   }
+
   toggle() {
     this.enabled = !this.enabled;
     try { localStorage.setItem('ws-sound', this.enabled ? '1' : '0'); } catch { /* ignore */ }
-    if (this.master) this.master.gain.value = this.enabled ? 0.55 : 0;
+    if (this.master) this.master.gain.setTargetAtTime(this.enabled ? 0.5 : 0, this.ctx.currentTime, 0.05);
     return this.enabled;
   }
-  throttle(name, ms) {
-    const now = performance.now();
-    if (this.last[name] && now - this.last[name] < ms) return false;
-    this.last[name] = now; return true;
-  }
-  tone(freq, dur, { type = 'sine', vol = 0.2, slide = 0, delay = 0 } = {}) {
-    if (!this.ctx) return;
-    const t = this.ctx.currentTime + delay;
-    const o = this.ctx.createOscillator(), g = this.ctx.createGain();
-    o.type = type; o.frequency.setValueAtTime(freq, t);
-    if (slide) o.frequency.exponentialRampToValueAtTime(Math.max(30, freq + slide), t + dur);
-    g.gain.setValueAtTime(0.0001, t);
-    g.gain.exponentialRampToValueAtTime(vol, t + 0.008);
-    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
-    o.connect(g); g.connect(this.master);
-    o.start(t); o.stop(t + dur + 0.02);
-  }
-  noise(dur, { vol = 0.2, freq = 800, q = 1, type = 'bandpass', delay = 0 } = {}) {
-    if (!this.ctx) return;
-    const t = this.ctx.currentTime + delay;
-    const len = Math.ceil(this.ctx.sampleRate * dur);
-    const buf = this.ctx.createBuffer(1, len, this.ctx.sampleRate);
-    const d = buf.getChannelData(0);
-    for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / len);
-    const src = this.ctx.createBufferSource(); src.buffer = buf;
-    const f = this.ctx.createBiquadFilter(); f.type = type; f.frequency.value = freq; f.Q.value = q;
-    const g = this.ctx.createGain(); g.gain.value = vol;
-    src.connect(f); f.connect(g); g.connect(this.master);
-    src.start(t);
-  }
-  startWind() {
-    const len = this.ctx.sampleRate * 4;
-    const buf = this.ctx.createBuffer(1, len, this.ctx.sampleRate);
-    const d = buf.getChannelData(0);
-    let last = 0;
-    for (let i = 0; i < len; i++) { last = last * 0.985 + (Math.random() * 2 - 1) * 0.015; d[i] = last * 6; }
-    const src = this.ctx.createBufferSource(); src.buffer = buf; src.loop = true;
-    const f = this.ctx.createBiquadFilter(); f.type = 'lowpass'; f.frequency.value = 500;
-    const g = this.ctx.createGain(); g.gain.value = 0.05;
-    src.connect(f); f.connect(g); g.connect(this.master); src.start();
-    this.windGain = g; this.windFilter = f;
+
+  ensureBlade() {
+    if (!this.ctx || this.bladeOsc) return;
+    this.bladeOsc = this.ctx.createOscillator();
+    this.bladeOsc.type = 'sawtooth';
+    this.bladeOsc.frequency.value = 70;
+    const filter = this.ctx.createBiquadFilter();
+    filter.type = 'lowpass';
+    filter.frequency.value = 420;
+    this.bladeGain = this.ctx.createGain();
+    this.bladeGain.gain.value = 0;
+    this.bladeOsc.connect(filter);
+    filter.connect(this.bladeGain);
+    this.bladeGain.connect(this.master);
+    this.bladeOsc.start();
   }
 
-  setWind(level) {
-    if (!this.windGain) return;
-    this.windGain.gain.value = 0.05 + level * 0.35;
-    this.windFilter.frequency.value = 500 + level * 900;
+  setBlade(spin) {
+    if (!this.ctx) return;
+    this.ensureBlade();
+    const t = this.ctx.currentTime;
+    const vol = this.enabled ? Math.min(0.18, Math.max(0, (spin - 0.8) * 0.02)) : 0;
+    this.bladeGain.gain.setTargetAtTime(vol, t, 0.08);
+    this.bladeOsc.frequency.setTargetAtTime(60 + spin * 18, t, 0.08);
   }
-  hit() { if (!this.throttle('hit', 60)) return; this.noise(0.12, { vol: 0.35, freq: 420, q: 0.8 }); this.tone(120, 0.12, { type: 'triangle', vol: 0.25, slide: -60 }); }
-  chop() { if (!this.throttle('chop', 60)) return; this.noise(0.09, { vol: 0.3, freq: 1600, q: 2 }); this.tone(220, 0.08, { type: 'square', vol: 0.06, slide: -80 }); }
-  growl() { if (!this.throttle('growl', 600)) return; this.tone(85, 0.5, { type: 'sawtooth', vol: 0.08, slide: -25 }); this.noise(0.4, { vol: 0.1, freq: 300, q: 3 }); }
-  splat() { if (!this.throttle('splat', 80)) return; this.noise(0.25, { vol: 0.35, freq: 600, q: 0.7 }); this.tone(90, 0.25, { type: 'sine', vol: 0.3, slide: -40 }); }
-  pop(i = 0) { if (!this.throttle('pop', 35)) return; this.tone(520 + Math.min(i, 30) * 22, 0.06, { type: 'sine', vol: 0.12, slide: 200 }); }
-  drop(i = 0) { if (!this.throttle('drop', 40)) return; this.tone(420 - Math.min(i, 20) * 6, 0.05, { type: 'triangle', vol: 0.1 }); }
-  cash() { if (!this.throttle('cash', 45)) return; this.tone(1320, 0.05, { type: 'square', vol: 0.04 }); this.tone(1760, 0.08, { type: 'square', vol: 0.04, delay: 0.04 }); }
-  pay() { if (!this.throttle('pay', 40)) return; this.tone(880, 0.04, { type: 'triangle', vol: 0.08, slide: 120 }); }
-  sizzle() { if (!this.throttle('sizzle', 300)) return; this.noise(0.35, { vol: 0.06, freq: 4000, q: 0.5, type: 'highpass' }); }
-  happy() { if (!this.throttle('happy', 120)) return; this.tone(660, 0.1, { vol: 0.12 }); this.tone(990, 0.14, { vol: 0.12, delay: 0.08 }); }
+
+  tone(freq, dur, { type = 'sine', vol = 0.18, slide = 0, delay = 0 } = {}) {
+    if (!this.ctx || !this.enabled) return;
+    const t = this.ctx.currentTime + delay;
+    const o = this.ctx.createOscillator();
+    const g = this.ctx.createGain();
+    o.type = type;
+    o.frequency.setValueAtTime(Math.max(40, freq), t);
+    if (slide) o.frequency.exponentialRampToValueAtTime(Math.max(40, freq + slide), t + dur);
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(vol, t + 0.01);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    o.connect(g);
+    g.connect(this.master);
+    o.start(t);
+    o.stop(t + dur + 0.02);
+  }
+
+  noise(dur, { vol = 0.15, freq = 900, q = 0.8, type = 'bandpass' } = {}) {
+    if (!this.ctx || !this.enabled) return;
+    const t = this.ctx.currentTime;
+    const len = Math.max(1, Math.ceil(this.ctx.sampleRate * dur));
+    const buf = this.ctx.createBuffer(1, len, this.ctx.sampleRate);
+    const data = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) data[i] = (Math.random() * 2 - 1) * (1 - i / len);
+    const src = this.ctx.createBufferSource();
+    src.buffer = buf;
+    const f = this.ctx.createBiquadFilter();
+    f.type = type;
+    f.frequency.value = freq;
+    f.Q.value = q;
+    const gn = this.ctx.createGain();
+    gn.gain.value = vol;
+    src.connect(f);
+    f.connect(gn);
+    gn.connect(this.master);
+    src.start(t);
+  }
+
+  wind() {
+    const len = this.ctx.sampleRate * 4;
+    const buf = this.ctx.createBuffer(1, len, this.ctx.sampleRate);
+    const data = buf.getChannelData(0);
+    let last = 0;
+    for (let i = 0; i < len; i++) {
+      last = last * 0.985 + (Math.random() * 2 - 1) * 0.02;
+      data[i] = last * 4;
+    }
+    const src = this.ctx.createBufferSource();
+    src.buffer = buf;
+    src.loop = true;
+    const f = this.ctx.createBiquadFilter();
+    f.type = 'lowpass';
+    f.frequency.value = 500;
+    this.windGain = this.ctx.createGain();
+    this.windGain.gain.value = 0.18;
+    src.connect(f);
+    f.connect(this.windGain);
+    this.windGain.connect(this.master);
+    src.start();
+  }
+
+  setWind(amount) {
+    if (!this.windGain || !this.ctx) return;
+    this.windGain.gain.setTargetAtTime(0.12 + amount * 0.28, this.ctx.currentTime, 0.4);
+  }
+
+  chop() {
+    this.noise(0.12, { vol: 0.22, freq: 280, q: 0.6, type: 'lowpass' });
+    this.tone(140, 0.08, { type: 'triangle', vol: 0.12, slide: -60 });
+  }
+
+  coin() {
+    if (!this.ctx) return;
+    const now = performance.now();
+    if (now - this.coinT > 400) this.coinN = 0;
+    this.coinT = now;
+    this.coinN = Math.min(8, this.coinN + 1);
+    this.tone(680 + this.coinN * 40, 0.07, { type: 'square', vol: 0.06 });
+  }
+
+  deposit() {
+    this.tone(220, 0.09, { type: 'triangle', vol: 0.1, slide: -40 });
+  }
+
   build() {
-    this.noise(0.6, { vol: 0.25, freq: 300, q: 0.6, type: 'lowpass' });
-    [523, 659, 784, 1046].forEach((f, i) => this.tone(f, 0.35, { type: 'triangle', vol: 0.12, delay: i * 0.07 }));
+    this.tone(330, 0.12, { type: 'triangle', vol: 0.14 });
+    this.tone(440, 0.14, { type: 'triangle', vol: 0.12, delay: 0.06 });
+    this.tone(660, 0.18, { type: 'sine', vol: 0.1, delay: 0.12 });
+    this.noise(0.18, { vol: 0.08, freq: 600, type: 'highpass' });
   }
-  whoosh() { if (!this.throttle('whoosh', 250)) return; this.noise(0.25, { vol: 0.12, freq: 900, q: 1.5 }); }
-  shoot() { if (!this.throttle('shoot', 90)) return; this.tone(300, 0.08, { type: 'square', vol: 0.05, slide: -150 }); this.noise(0.08, { vol: 0.08, freq: 2000, q: 3 }); }
-  boom() { this.noise(0.9, { vol: 0.5, freq: 150, q: 0.5, type: 'lowpass' }); this.tone(55, 0.8, { vol: 0.4, slide: -20 }); }
-  whistle() { if (!this.throttle('whistle', 3500)) return; this.tone(1180, 0.55, { type: 'triangle', vol: 0.05, slide: 40 }); this.tone(1490, 0.55, { type: 'triangle', vol: 0.04, slide: 40 }); this.noise(0.5, { vol: 0.05, freq: 5000, q: 0.6, type: 'highpass' }); }
-  cannon() { if (!this.throttle('cannon', 110)) return; this.noise(0.35, { vol: 0.28, freq: 260, q: 0.6, type: 'lowpass' }); this.tone(70, 0.3, { vol: 0.22, slide: -30 }); }
-  clank() { if (!this.throttle('clank', 260)) return; this.tone(180 + Math.random() * 60, 0.07, { type: 'square', vol: 0.035 }); }
-  heartbeat() { if (!this.throttle('heart', 900)) return; this.tone(55, 0.25, { vol: 0.3 }); this.tone(50, 0.25, { vol: 0.25, delay: 0.22 }); }
-  fanfare() { [392, 523, 659, 784, 1046].forEach((f, i) => this.tone(f, 0.5, { type: 'triangle', vol: 0.13, delay: i * 0.12 })); }
+
+  bow() {
+    this.noise(0.06, { vol: 0.12, freq: 1400, q: 0.7 });
+    this.tone(520, 0.1, { type: 'triangle', vol: 0.08, slide: -300 });
+  }
+
+  whoosh() {
+    this.noise(0.22, { vol: 0.16, freq: 700, q: 0.5, type: 'bandpass' });
+    this.tone(240, 0.18, { type: 'sawtooth', vol: 0.04, slide: -80 });
+  }
+
+  beast(kind) {
+    if (kind === 'alpha') {
+      this.noise(0.45, { vol: 0.22, freq: 180, q: 0.7, type: 'lowpass' });
+      this.tone(90, 0.4, { type: 'sawtooth', vol: 0.08, slide: -40 });
+      return;
+    }
+    if (kind === 'bear') {
+      this.noise(0.28, { vol: 0.16, freq: 220, q: 0.8, type: 'lowpass' });
+      this.tone(110, 0.22, { type: 'triangle', vol: 0.07, slide: -30 });
+      return;
+    }
+    this.noise(0.16, { vol: 0.1, freq: 500, q: 1, type: 'bandpass' });
+    this.tone(320, 0.12, { type: 'sawtooth', vol: 0.04, slide: 80 });
+  }
+
+  hit() {
+    this.noise(0.08, { vol: 0.12, freq: 200, type: 'lowpass' });
+  }
+
+  chime() {
+    this.tone(523, 0.18, { type: 'sine', vol: 0.1 });
+    this.tone(659, 0.22, { type: 'sine', vol: 0.08, delay: 0.08 });
+    this.tone(784, 0.28, { type: 'sine', vol: 0.07, delay: 0.16 });
+  }
+
+  radio() {
+    this.noise(0.25, { vol: 0.05, freq: 1800, q: 0.4, type: 'highpass' });
+    this.tone(880, 0.06, { type: 'square', vol: 0.03 });
+  }
 }
