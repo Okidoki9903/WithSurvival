@@ -1,82 +1,94 @@
-// Floating joystick (touch / mouse drag), two-finger pinch or mouse wheel
-// zoom, and keyboard input.
-const ZMIN = 0.72, ZMAX = 1.55;
-const clampZ = (z) => Math.min(ZMAX, Math.max(ZMIN, z));
+// Floating joystick (touch / mouse) plus WASD, arrows and ZQSD.
+const KEY_FWD = new Set(['w', 'z', 'arrowup']);
+const KEY_BACK = new Set(['s', 'arrowdown']);
+const KEY_LEFT = new Set(['a', 'q', 'arrowleft']);
+const KEY_RIGHT = new Set(['d', 'arrowright']);
 
 export class Input {
-  constructor(el, joyEl, knobEl) {
-    this.x = 0; this.z = 0; // screen-space intent: x right, z down
+  constructor(zone, joy, knob) {
+    this.zone = zone;
+    this.joy = joy;
+    this.knob = knob;
     this.keys = new Set();
-    this.active = null;
-    this.joy = joyEl; this.knob = knobEl;
-    this.onFirst = null;
-    this.zoom = 1;
-    this.pointers = new Map();
-    this.pinch = null;
-    const R = 56;
-    const releaseStick = () => { this.active = null; this.x = 0; this.z = 0; this.joy.classList.remove('on'); };
-    el.addEventListener('pointerdown', (e) => {
-      this.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
-      el.setPointerCapture?.(e.pointerId);
-      this.onFirst && this.onFirst();
-      if (this.pointers.size === 2) {
-        // second finger: pinch to zoom instead of walking
-        releaseStick();
-        const [a, b] = [...this.pointers.values()];
-        this.pinch = { d: Math.hypot(a.x - b.x, a.y - b.y) || 1, zoom: this.zoom };
-        return;
-      }
-      if (this.active !== null || this.pinch) return;
-      this.active = e.pointerId;
-      this.ox = e.clientX; this.oy = e.clientY;
-      this.joy.style.transform = `translate(${e.clientX}px, ${e.clientY}px)`;
-      this.joy.classList.add('on');
-      this.knob.style.transform = 'translate(-50%, -50%)';
-    });
-    el.addEventListener('pointermove', (e) => {
-      const pt = this.pointers.get(e.pointerId);
-      if (pt) { pt.x = e.clientX; pt.y = e.clientY; }
-      if (this.pinch && this.pointers.size >= 2) {
-        const [a, b] = [...this.pointers.values()];
-        const d = Math.hypot(a.x - b.x, a.y - b.y) || 1;
-        this.zoom = clampZ(this.pinch.zoom * this.pinch.d / d);
-        return;
-      }
-      if (e.pointerId !== this.active) return;
-      let dx = e.clientX - this.ox, dy = e.clientY - this.oy;
-      const d = Math.hypot(dx, dy);
-      if (d > R) { this.ox += dx - dx / d * R; this.oy += dy - dy / d * R; dx = dx / d * R; dy = dy / d * R; this.joy.style.transform = `translate(${this.ox}px, ${this.oy}px)`; }
-      this.x = dx / R; this.z = dy / R;
-      const m = Math.hypot(this.x, this.z);
-      if (m < 0.12) { this.x = 0; this.z = 0; }
-      this.knob.style.transform = `translate(calc(-50% + ${dx}px), calc(-50% + ${dy}px))`;
-    });
-    const end = (e) => {
-      this.pointers.delete(e.pointerId);
-      if (this.pointers.size < 2) this.pinch = null;
-      if (e.pointerId === this.active) releaseStick();
-    };
-    el.addEventListener('pointerup', end);
-    el.addEventListener('pointercancel', end);
-    el.addEventListener('wheel', (e) => { e.preventDefault(); this.zoom = clampZ(this.zoom * Math.exp(e.deltaY * 0.0012)); }, { passive: false });
-    window.addEventListener('keydown', (e) => {
-      this.keys.add(e.code); this.onFirst && this.onFirst();
-      if (e.code === 'Equal' || e.code === 'NumpadAdd') this.zoom = clampZ(this.zoom / 1.12);
-      if (e.code === 'Minus' || e.code === 'NumpadSubtract') this.zoom = clampZ(this.zoom * 1.12);
-    });
-    window.addEventListener('keyup', (e) => this.keys.delete(e.code));
-    window.addEventListener('blur', () => { this.keys.clear(); this.pointers.clear(); this.pinch = null; releaseStick(); });
+    this.pointerId = null;
+    this.origin = { x: 0, y: 0 };
+    this.point = { x: 0, z: 0 };
+    this._onDown = (e) => this.down(e);
+    this._onMove = (e) => this.move(e);
+    this._onUp = (e) => this.up(e);
+    this._onKeyDown = (e) => this.key(e, true);
+    this._onKeyUp = (e) => this.key(e, false);
+    zone.addEventListener('pointerdown', this._onDown);
+    window.addEventListener('pointermove', this._onMove);
+    window.addEventListener('pointerup', this._onUp);
+    window.addEventListener('pointercancel', this._onUp);
+    window.addEventListener('keydown', this._onKeyDown);
+    window.addEventListener('keyup', this._onKeyUp);
   }
+
+  key(e, down) {
+    const k = e.key.toLowerCase();
+    if (KEY_FWD.has(k) || KEY_BACK.has(k) || KEY_LEFT.has(k) || KEY_RIGHT.has(k)) {
+      e.preventDefault();
+      if (down) this.keys.add(k);
+      else this.keys.delete(k);
+    }
+  }
+
+  down(e) {
+    if (this.pointerId !== null) return;
+    if (e.target.closest && e.target.closest('button, #journal, #menu, #start')) return;
+    this.pointerId = e.pointerId;
+    this.origin.x = e.clientX;
+    this.origin.y = e.clientY;
+    this.joy.style.left = `${e.clientX}px`;
+    this.joy.style.top = `${e.clientY}px`;
+    this.joy.classList.add('on');
+    this.point.x = 0;
+    this.point.z = 0;
+    this.knob.style.transform = 'translate(-50%, -50%)';
+  }
+
+  move(e) {
+    if (e.pointerId !== this.pointerId) return;
+    const dx = e.clientX - this.origin.x;
+    const dy = e.clientY - this.origin.y;
+    const max = 54;
+    const len = Math.hypot(dx, dy) || 1;
+    const k = Math.min(1, len / max);
+    const nx = (dx / len) * k;
+    const ny = (dy / len) * k;
+    this.point.x = nx;
+    this.point.z = -ny;
+    this.knob.style.transform = `translate(calc(-50% + ${nx * max}px), calc(-50% + ${ny * max}px))`;
+  }
+
+  up(e) {
+    if (e.pointerId !== this.pointerId) return;
+    this.pointerId = null;
+    this.point.x = 0;
+    this.point.z = 0;
+    this.joy.classList.remove('on');
+  }
+
   read() {
-    let kx = 0, kz = 0;
-    const k = this.keys;
-    if (k.has('KeyA') || k.has('KeyQ') || k.has('ArrowLeft')) kx -= 1;
-    if (k.has('KeyD') || k.has('ArrowRight')) kx += 1;
-    if (k.has('KeyW') || k.has('KeyZ') || k.has('ArrowUp')) kz -= 1;
-    if (k.has('KeyS') || k.has('ArrowDown')) kz += 1;
-    if (kx || kz) { const m = Math.hypot(kx, kz); return { x: kx / m, z: kz / m }; }
-    const m = Math.hypot(this.x, this.z);
-    if (m > 1) return { x: this.x / m, z: this.z / m };
-    return { x: this.x, z: this.z };
+    let x = this.point.x;
+    let z = this.point.z;
+    let f = 0;
+    let r = 0;
+    for (const k of this.keys) {
+      if (KEY_FWD.has(k)) f += 1;
+      if (KEY_BACK.has(k)) f -= 1;
+      if (KEY_RIGHT.has(k)) r += 1;
+      if (KEY_LEFT.has(k)) r -= 1;
+    }
+    x += r;
+    z += f;
+    const len = Math.hypot(x, z);
+    if (len > 1) {
+      x /= len;
+      z /= len;
+    }
+    return { x, z };
   }
 }
